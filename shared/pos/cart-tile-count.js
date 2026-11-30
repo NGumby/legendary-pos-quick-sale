@@ -11,6 +11,7 @@ function normalize(value) {
 export function countCartItemsForTile(cart, kind, value = '') {
   const lineItems = Array.isArray(cart?.lineItems) ? cart.lineItems : [];
   let count = 0;
+  let normalizedValue;
 
   for (const item of lineItems) {
     const properties = item?.properties || {};
@@ -20,13 +21,13 @@ export function countCartItemsForTile(cart, kind, value = '') {
     if (kind === 'vendors') {
       if (!vendorSale) continue;
     } else if (kind === 'condition') {
-      if (!quickSale || normalize(properties['_J4G Condition']) !== normalize(value)) continue;
+      if (!quickSale || normalize(properties['_J4G Condition']) !== (normalizedValue ??= normalize(value))) continue;
     } else if (kind === 'saleType') {
       // The other J4G tiles share a format catalog, not a unique cart source.
       // Identify the chosen sale by its recorded type, regardless of the tile
       // through which it was opened. This avoids counting unrelated products.
       const recordedType = properties['_J4G Sale Type'] || item?.title;
-      if (!quickSale || normalize(recordedType) !== normalize(value)) continue;
+      if (!quickSale || normalize(recordedType) !== (normalizedValue ??= normalize(value))) continue;
     } else {
       return 0;
     }

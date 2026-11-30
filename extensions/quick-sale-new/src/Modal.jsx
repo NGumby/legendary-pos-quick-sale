@@ -6,20 +6,9 @@
 // LEGENDARY-POS-UI-V5
 import '@shopify/ui-extensions/preact';
 
-// Shopify POS can fail to find a new custom sale when another cart line
-// has the same title. UPC/Title line properties are attached AFTER creation,
-// so give duplicates distinct, human-readable cart titles before adding.
-function nextUniqueCustomSaleTitle(baseTitle, cartLines) {
-  const used = new Set((Array.isArray(cartLines) ? cartLines : [])
-    .map(line => String(line?.title ?? '').trim()));
-  if (!used.has(baseTitle)) return baseTitle;
-  let suffix = 2;
-  while (used.has(`${baseTitle} (${suffix})`)) suffix += 1;
-  return `${baseTitle} (${suffix})`;
-}
-
 import {render} from 'preact';
 import {useEffect, useRef, useState} from 'preact/hooks';
+import {createQuickSaleSubmission, describeSale, INITIAL_SUBMISSION} from '../../../shared/pos/quick-sale-submission.js';
 import {ACTIVE_PRESET_ID, PRESETS} from './presets.js';
 import {initialChooserState, isConditionChooser} from './chooser-state.js';
 import {appendKeypadDigit, deleteKeypadDigit, buildSale, normalizeUpc, parsePriceToCents} from './logic.js';
@@ -32,7 +21,7 @@ const initial = initialChooserState(seed);
 const conditionChooser = isConditionChooser(seed.id);
 
 function QuickSale() {
-  const [settings, setSettings] = useState(defaultSettings());
+  const [settings, setSettings] = useState(defaultSettings);
   const [condition, setCondition] = useState(initial.condition);
   const [formatId, setFormatId] = useState(initial.formatId);
   const [typeChosen, setTypeChosen] = useState(initial.typeChosen);
@@ -48,15 +37,15 @@ function QuickSale() {
   const [price, setPrice] = useState('');
   const [tabletDevice, setTabletDevice] = useState(false);
   const [tabletOverride, setTabletOverride] = useState(null);
-  const [savedCount, setSavedCount] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const [{pending, failure, savedCount}, setSubmission] = useState(INITIAL_SUBMISSION);
+  const [sales] = useState(() => createQuickSaleSubmission(shopify.cart, setSubmission));
+  const entryLocked = Boolean(pending && !pending.keepOpen);
   const [configBusy, setConfigBusy] = useState(false);
   const [error, setError] = useState('');
   const [configError, setConfigError] = useState('');
   const [configNotice, setConfigNotice] = useState('');
   const upcField = useRef(null);
   const acceptScan = useRef(true);
-  const isSubmitting = useRef(false);
   const recentScan = useRef({code: '', at: 0});
 
   // A condition-only tile must wait for an explicit format choice. Never
@@ -72,7 +61,9 @@ function QuickSale() {
       // Local cache ensures fast startup if the store loses connectivity;
       // the Shopify metaobject remains the authoritative cross-device source.
       const cached = await loadCachedSettings();
-      if (mounted && cached) setSettings(cached);
+      if (!mounted) return;
+      if (cached) setSettings(cached.settings);
+      if (cached?.fresh) return;
       try {
         const remote = await loadSettings();
         if (mounted) {
@@ -97,7 +88,8 @@ function QuickSale() {
         firstEvent = false;
         if (code && code === oldCode) return;
       }
-      if (!code || !acceptScan.current || isSubmitting.current) return;
+      const saving = sales.current.pending;
+      if (!code || !acceptScan.current || (saving && !saving.keepOpen)) return;
       const now = Date.now();
       if (recentScan.current.code === code && now - recentScan.current.at < 650) return;
       recentScan.current = {code, at: now};
@@ -126,7 +118,7 @@ function QuickSale() {
   useEffect(() => {
     if (!typeChosen) return;
     try {upcField.current?.focus?.();} catch (_) { /* Native POS focus varies by build. */ }
-  }, [typeChosen, savedCount]);
+  }, [typeChosen]);
 
   // If a merchant disables a selected format remotely, reopen the chooser
   // instead of silently switching the sale to another type.
@@ -158,7 +150,7 @@ function QuickSale() {
     setError('');
   }
   function pressKey(key) {
-    if (busy) return;
+    if (entryLocked) return;
     acceptScan.current = false;
     if (key === 'Clear') setPrice('');
     else if (key === 'Back') setPrice(old => deleteKeypadDigit(old));
@@ -167,6 +159,7 @@ function QuickSale() {
   function resetItem() {
     setUpc(''); setTitle(''); setPrice(''); setError('');
     acceptScan.current = true;
+    try {upcField.current?.focus?.();} catch (_) { /* Focus is optional. */ }
   }
   function changeFormat(id, patch) {
     setSettings(old => ({...old, formats: old.formats.map(f => f.id === id ? {...f, ...patch} : f)}));
@@ -194,27 +187,16 @@ function QuickSale() {
   }
 
   async function addItem(keepOpen) {
-    if (isSubmitting.current || !preset) return;
+    if (!preset || sales.current.pending || sales.current.failure) return;
     let payload;
     try {payload = buildSale(preset, {upc, title: upc.trim() ? '' : title, price});}
     catch (e) {setError(e.message); return;}
-    isSubmitting.current = true; setBusy(true); setError('');
-    let uuid = '';
-    try {
-      if (shopify.cart.current.value?.editable === false) throw new Error('Cart is not editable.');
-      uuid = await shopify.cart.addCustomSale({...payload.item, title: nextUniqueCustomSaleTitle(payload.item.title, shopify.cart.current.value?.lineItems)});
-      if (!uuid) throw new Error('Shopify did not return a line item UUID.');
-      try {await shopify.cart.addLineItemProperties(uuid, payload.properties);}
-      catch (metadataError) {
-        try {await shopify.cart.removeLineItem(uuid); uuid = '';}
-        catch {throw new Error('Sale added without UPC/details. Manually remove it from the cart.');}
-        throw metadataError;
-      }
-      shopify.toast.show(`Added ${preset.label} $${payload.item.price}`);
-      setSavedCount(v => v + 1);
-      if (keepOpen) resetItem(); else window.close();
-    } catch (e) {setError(e.message || 'Could not add sale.');}
-    finally {isSubmitting.current = false; setBusy(false);}
+    setError('');
+    const saved = await sales.submit(payload, keepOpen, resetItem);
+    if (saved) {
+      shopify.toast.show(`Added ${payload.item.title} $${payload.item.price}`);
+      if (!keepOpen) window.close();
+    }
   }
 
   // Tablet devices use two native Polaris columns. The manual layout switch is
@@ -222,13 +204,12 @@ function QuickSale() {
   // On a narrow tablet, the two columns wrap instead of clipping action buttons.
   const tabletMode = tabletOverride === null ? tabletDevice : tabletOverride;
   const edit = settings.formats.find(f => f.id === editFormatId) || settings.formats[0];
-  const saleDisabled = busy || !preset || parsePriceToCents(price) === null;
-  const readyLabel = savedCount ? `${savedCount} added. Ready for next item` : 'Ready for next item';
+  const saleDisabled = Boolean(pending || failure || !preset || parsePriceToCents(price) === null);
   const typeSelector = (
     <s-stack gap="small">
       <s-stack direction="inline" gap="base" alignItems="center" justifyContent="space-between">
         <s-text type="strong">{chosen ? `${formatIcon(chosen)} ` : ''}{preset?.label || `Choose a ${condition.toLowerCase()} item type`}</s-text>
-        <s-button variant="secondary" disabled={busy} onClick={() => setShowTypes(v => !v)}>
+        <s-button variant="secondary" disabled={entryLocked} onClick={() => setShowTypes(v => !v)}>
           {showTypes ? 'Hide types' : 'Show types'}
         </s-button>
       </s-stack>
@@ -237,18 +218,18 @@ function QuickSale() {
           {!conditionChooser && (
             <s-stack direction="inline" gap="small">
               <s-button variant={condition === 'Used' ? 'primary' : 'secondary'}
-                disabled={busy} onClick={() => changeCondition('Used')}>Used</s-button>
+                disabled={entryLocked} onClick={() => changeCondition('Used')}>Used</s-button>
               <s-button variant={condition === 'New' ? 'primary' : 'secondary'}
-                disabled={busy} onClick={() => changeCondition('New')}>New</s-button>
+                disabled={entryLocked} onClick={() => changeCondition('New')}>New</s-button>
             </s-stack>
           )}
           <s-stack direction="inline" gap="small">
             {settings.formats.filter(f => condition === 'New' ? f.new : f.used).map(f => (
               <s-button key={f.id} variant={chosen?.id === f.id ? 'primary' : 'secondary'}
-                disabled={busy} onClick={() => selectFormat(f.id)}>{formatIcon(f)} {f.label}</s-button>
+                disabled={entryLocked} onClick={() => selectFormat(f.id)}>{formatIcon(f)} {f.label}</s-button>
             ))}
           </s-stack>
-          <s-button variant="secondary" disabled={busy}
+          <s-button variant="secondary" disabled={Boolean(pending || failure)}
             onClick={() => {setManage(true); setConfigNotice('');}}>Manage formats & pricing</s-button>
         </s-stack>
       )}
@@ -256,14 +237,14 @@ function QuickSale() {
   );
   const upcInput = (
     <s-text-field ref={upcField} label="UPC (optional)" placeholder="Scan or enter barcode"
-      maxLength={64} value={upc} disabled={busy} onInput={e => updateUpc(e.currentTarget.value)}>
-      <s-button slot="accessory" variant="secondary" disabled={busy}
+      maxLength={64} value={upc} disabled={entryLocked} onInput={e => updateUpc(e.currentTarget.value)}>
+      <s-button slot="accessory" variant="secondary" disabled={entryLocked}
         onClick={() => shopify.scanner.showCameraScanner()}>{'\u{1F4F7}'}</s-button>
     </s-text-field>
   );
   const optionalTitle = !upc.trim() && (
     <s-text-field label="Title (optional)" placeholder="Movie, game or item name"
-      value={title} maxLength={180} disabled={busy}
+      value={title} maxLength={180} disabled={entryLocked}
       onInput={e => setTitle(e.currentTarget.value)}/>
   );
   // Native POS buttons retain their background and readable labels on Android.
@@ -277,7 +258,7 @@ function QuickSale() {
         <s-stack key={row} direction="inline" gap="small-100" alignItems="center">
           {KEYS.slice(row * 3, row * 3 + 3).map(key => (
             <s-box key={key} inlineSize={tabletMode ? '116px' : '98px'} blockSize="64px">
-              <s-button variant="secondary" disabled={busy} onClick={() => pressKey(key)}>
+              <s-button variant="secondary" disabled={entryLocked} onClick={() => pressKey(key)}>
                 {key === 'Clear' ? 'CLR' : key === 'Back' ? '⌫' : key}
               </s-button>
             </s-box>
@@ -291,17 +272,33 @@ function QuickSale() {
   const saleFooter = (
     <s-stack direction="inline" gap="base" justifyContent="space-between" alignItems="center">
       <s-box inlineSize="46%">
-        <s-button variant="secondary" disabled={saleDisabled} loading={busy}
+        <s-button variant="secondary" disabled={saleDisabled} loading={entryLocked}
           onClick={() => addItem(false)}>Add & Close</s-button>
       </s-box>
       <s-box inlineSize="46%">
-        <s-button variant="primary" disabled={saleDisabled} loading={busy}
+        <s-button variant="primary" disabled={saleDisabled} loading={Boolean(pending?.keepOpen)}
           onClick={() => addItem(true)}>Add & Next</s-button>
       </s-box>
     </s-stack>
   );
   const alerts = (
     <s-stack gap="small">
+      {pending?.keepOpen && <s-text>Saving {describeSale(pending.payload)}. Enter the next item.</s-text>}
+      {!pending && !failure && savedCount > 0 && <s-text type="small">{savedCount} added. Ready for next item</s-text>}
+      {failure && (
+        <s-stack gap="small">
+          <s-banner tone="critical" heading={`${describeSale(failure.payload)}: ${failure.message}`} />
+          {!failure.canRetry && <s-text>Check the cart before entering this item again.</s-text>}
+          <s-stack direction="inline" gap="small">
+            {failure.keepOpen && failure.canRetry && (
+              <s-button variant="primary" onClick={async () => {
+                if (await sales.retryFailure(failure)) shopify.toast.show(`Added ${describeSale(failure.payload)}`);
+              }}>Retry previous item</s-button>
+            )}
+            <s-button variant="secondary" onClick={sales.dismissFailure}>Dismiss</s-button>
+          </s-stack>
+        </s-stack>
+      )}
       {error && <s-banner tone="critical" heading={String(error || 'Quick Sale failed')} />}
       {configError && <s-banner tone="warning" heading={String(configError || 'Shared settings unavailable')} />}
       {!preset && <s-banner tone="info" heading={`Select a ${condition.toLowerCase()} item type to begin.`} />}
@@ -327,7 +324,7 @@ function QuickSale() {
     </s-stack>
   );
   // Format names and vendors stay behind Edit details to keep the editor compact.
-  const formatList = (
+  const formatList = manage && (
     <s-stack gap="base">
       <s-text type="strong">Item types</s-text>
       <s-stack direction="inline" gap="small">
@@ -351,7 +348,7 @@ function QuickSale() {
       {iconPickerTarget === 'new' && renderIconPicker('new')}
     </s-stack>
   );
-  const formatDetails = (
+  const formatDetails = manage && (
     <s-stack gap="base">
       <s-text type="strong">{edit ? `${formatIcon(edit)} ${edit.label}` : 'Select an item type'}</s-text>
       {edit && (
@@ -452,7 +449,6 @@ function QuickSale() {
                       {upcInput}
                       {optionalTitle}
                       {alerts}
-                      {savedCount > 0 && <s-text type="small">{readyLabel}</s-text>}
                     </s-stack>
                   </s-box>
                   <s-box inlineSize="46%" minInlineSize="300px">
@@ -467,7 +463,6 @@ function QuickSale() {
                   {upcInput}
                   {optionalTitle}
                   {alerts}
-                  {savedCount > 0 && <s-text type="small">{readyLabel}</s-text>}
                   {priceKeypad}
                 </s-stack>
               )}

@@ -1,16 +1,6 @@
 import '@shopify/ui-extensions/preact';
 
-// Shopify POS can fail to find a new custom sale when another cart line
-// has the same title. UPC/Title line properties are attached AFTER creation,
-// so give duplicates distinct, human-readable cart titles before adding.
-function nextUniqueCustomSaleTitle(baseTitle, cartLines) {
-  const used = new Set((Array.isArray(cartLines) ? cartLines : [])
-    .map(line => String(line?.title ?? '').trim()));
-  if (!used.has(baseTitle)) return baseTitle;
-  let suffix = 2;
-  while (used.has(`${baseTitle} (${suffix})`)) suffix += 1;
-  return `${baseTitle} (${suffix})`;
-}
+import {nextUniqueCustomSaleTitle} from '../../../shared/pos/quick-sale-submission.js';
 
 import {render} from 'preact';
 import {useEffect, useRef, useState} from 'preact/hooks';

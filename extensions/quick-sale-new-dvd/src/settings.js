@@ -162,10 +162,11 @@ export async function saveSettings(settings) {
   return clean;
 }
 
+import {readQuickSaleSettings, writeQuickSaleSettings} from '../../../shared/pos/settings-cache.js';
+
 export async function loadCachedSettings() {
-  try { const v = await shopify.storage.get(SETTINGS_CACHE_KEY); return v ? cleanSettings(v) : null; }
-  catch { return null; }
+  return readQuickSaleSettings(shopify.storage, SETTINGS_CACHE_KEY, cleanSettings);
 }
 export async function cacheSettings(settings) {
-  try { await shopify.storage.set(SETTINGS_CACHE_KEY, settings); } catch (_) { /* Cache is optional. */ }
+  return writeQuickSaleSettings(shopify.storage, SETTINGS_CACHE_KEY, settings);
 }
